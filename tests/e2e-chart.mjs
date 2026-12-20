@@ -99,7 +99,7 @@ async function drag(page, x1, y1, x2, y2) {
   await page.context().close();
 }
 
-// ---------------------------------------------------------------- panels, fullscreen, quick trade
+// ---------------------------------------------------------------- panels, fullscreen, buy/sell on the chart
 {
   const page = await open({ width: 1366, height: 768 });
   const h0 = (await chartBox(page)).height, w0 = (await chartBox(page)).width;
@@ -107,27 +107,32 @@ async function drag(page, x1, y1, x2, y2) {
   await page.click('#btnBottom');
   await page.waitForTimeout(250);
   const h1 = (await chartBox(page)).height;
-  ok(h1 > h0 + 80, `folding the bottom panel makes the chart taller (${Math.round(h0)} → ${Math.round(h1)} px)`);
-  await page.click('#tabs [data-tab="trades"]');
+  ok(h1 > h0 + 80, `collapsing the account manager makes the chart taller (${Math.round(h0)} → ${Math.round(h1)} px)`);
+  await page.click('#tabs [data-tab="trades"]').catch(() => {});
+  await page.click('#btnBottom');
   await page.waitForTimeout(250);
-  ok(!(await page.evaluate(() => document.querySelector('#trainer').classList.contains('bottom-min'))), 'clicking a tab unfolds it');
+  ok(!(await page.evaluate(() => document.querySelector('#trainer').classList.contains('bottom-min'))), 'and it opens again');
 
   const sp = await page.locator('#splitBottom').boundingBox();
-  const bh0 = (await page.locator('.bottom').boundingBox()).height;
-  await drag(page, sp.x + sp.width / 2, sp.y + 5, sp.x + sp.width / 2, sp.y + 5 - 90);
-  const bh1 = (await page.locator('.bottom').boundingBox()).height;
-  ok(Math.abs(bh1 - bh0 - 90) < 12, `the bottom panel resizes by dragging its edge (${Math.round(bh0)} → ${Math.round(bh1)} px)`);
+  const bh0 = (await page.locator('#bottom').boundingBox()).height;
+  await drag(page, sp.x + sp.width / 2, sp.y + 3, sp.x + sp.width / 2, sp.y + 3 - 90);
+  const bh1 = (await page.locator('#bottom').boundingBox()).height;
+  ok(Math.abs(bh1 - bh0 - 90) < 12, `the account manager resizes by dragging its edge (${Math.round(bh0)} → ${Math.round(bh1)} px)`);
 
-  await page.click('#btnSide');
+  await page.click('#rail [data-panel="order"]');
   await page.waitForTimeout(250);
   const w1 = (await chartBox(page)).width;
-  ok(w1 > w0 + 250, `hiding the side panel widens the chart (${Math.round(w0)} → ${Math.round(w1)} px)`);
-  ok(await page.locator('#quickTrade').isVisible(), 'the trade bar appears on the chart');
-  await page.click('#quickTrade [data-qt="plus"]');
+  ok(w1 > w0 + 250, `closing the side panel widens the chart (${Math.round(w0)} → ${Math.round(w1)} px)`);
+  ok(await page.locator('#quickTrade').isVisible(), 'buy and sell buttons sit on the chart');
+  const q = await page.evaluate(() => window.__tt.E.bQuote(window.__tt.st.broker));
+  ok(q.ask > q.bid && /\d/.test(await page.locator('#qtAsk').textContent()), `the buttons show the bid and ask (${q.bid} / ${q.ask})`);
+  await page.fill('#qtQty', '2');
+  await page.press('#qtQty', 'Enter');
   await page.click('#quickTrade [data-qt="buy"]');
   await page.waitForTimeout(150);
-  ok(await page.evaluate(() => window.__tt.st.broker.pos && window.__tt.st.broker.pos.qty === 2 && window.__tt.st.broker.pos.side === 1), 'trade bar: + then Buy opens a 2-lot long');
-  ok(/Long 2/.test(await page.locator('#qtPos').textContent()), 'trade bar shows the position');
+  const pos = await page.evaluate(() => window.__tt.st.broker.pos && { qty: window.__tt.st.broker.pos.qty, side: window.__tt.st.broker.pos.side, avg: window.__tt.st.broker.pos.avg });
+  ok(pos && pos.qty === 2 && pos.side === 1 && pos.avg >= q.ask, `quantity 2 then Buy opens a 2-lot long at the ask or worse (${pos && pos.avg})`);
+  ok(/Long/.test(await page.locator('#panel-positions').textContent()), 'the position shows in the account manager');
 
   // Shift+F is fullscreen, never Flatten
   await page.keyboard.press('Shift+F');
@@ -137,9 +142,9 @@ async function drag(page, x1, y1, x2, y2) {
   const th = (await page.locator('#trainer').boundingBox()).height;
   ok(Math.abs(th - 768) < 2, `fullscreen fills the window (${Math.round(th)} px)`);
   if (SHOTS) await page.screenshot({ path: path.join(OUT, 'chart-full.png') });
-  await page.click('#quickTrade [data-qt="flat"]');
+  await page.keyboard.press('f');
   await page.waitForTimeout(150);
-  ok(await page.evaluate(() => !window.__tt.st.broker.pos), 'trade bar: Flat closes it');
+  ok(await page.evaluate(() => !window.__tt.st.broker.pos), 'F flattens');
   await page.click('#btnFull');
   await page.waitForTimeout(250);
   ok(!(await page.evaluate(() => document.querySelector('.trainer-host').classList.contains('tt-full'))), 'the button leaves fullscreen');
@@ -148,8 +153,8 @@ async function drag(page, x1, y1, x2, y2) {
   await page.reload();
   await page.waitForFunction(() => window.__tt && window.__tt.st.rep, null, { timeout: 20000 });
   await page.waitForTimeout(300);
-  ok(await page.evaluate(() => document.querySelector('.workspace').classList.contains('side-off') && window.__tt.S.layout.bottomH > 0), 'panel layout is remembered');
-  await page.click('#btnSide');
+  ok(await page.evaluate(() => window.__tt.S.layout.widget === '' && window.__tt.S.layout.bottomH > 0 && document.querySelector('#sidePanel').hidden), 'panel layout is remembered');
+  await page.click('#rail [data-panel="order"]');
   await page.context().close();
 }
 
@@ -190,7 +195,7 @@ async function drag(page, x1, y1, x2, y2) {
   await page.waitForTimeout(400);
   const cb = await page.locator('#chart').boundingBox();
   ok(cb.height > 560, `phone fullscreen gives the chart most of the screen (${Math.round(cb.height)} px)`);
-  ok(await page.locator('#quickTrade').isVisible(), 'phone fullscreen shows the trade bar');
+  ok(await page.locator('#quickTrade').isVisible(), 'phone fullscreen shows the buy and sell buttons');
   ok(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth) <= 1, 'no sideways scroll');
   if (SHOTS) await page.screenshot({ path: path.join(OUT, 'phone-full.png') });
   await ctx.close();

@@ -11,6 +11,7 @@ import '@fontsource/jetbrains-mono/500.css';
 import '@fontsource/jetbrains-mono/600.css';
 import './trainer.css';
 import './globals.css';
+import './tv.css';
 import SiteNav from '@/components/SiteNav';
 import { supabaseConfigured } from '@/lib/supabase/config';
 import { getUser } from '@/lib/supabase/server';

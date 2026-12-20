@@ -1,5 +1,6 @@
 /* TradingTrainer engine: market data, time, indicators, order simulation,
  statistics and coaching rules. Pure logic, no DOM. */
+import { createQuoter, fastness, fastSlipTicks, queueAhead, noise } from './ticks.js';
 
 // ---------------------------------------------------------------- random
 function mulberry32(a) {
@@ -512,17 +513,38 @@ const INSTRUMENTS = {
   NQ: { code: 'NQ', name: 'E-mini Nasdaq-100', tick: 0.25, pointValue: 20, commission: 2 }
 };
 
+/**
+ * A simulated futures account.
+ * opts.slippageTicks / limitThrough: the simple model used when quotes are off.
+ * opts.quotes: model the bid and ask. Market orders buy the ask and sell the bid, stops fill at
+ *   the first price after the trigger plus slippage when the market is fast, and resting limits
+ *   fill by opts.fillMode: 'queue' (wait for the volume ahead of you to trade, or a trade
+ *   through your price), 'touch' (any trade at your price) or 'through' (only a trade through).
+ * opts.extraSlip: extra ticks on market and stop fills, on top of the model.
+ */
 function createBroker(inst, opts) {
-  return {
+  const b = {
     inst: Object.assign({}, inst),
-    opts: Object.assign({ slippageTicks: 1, limitThrough: false, conservative: true }, opts || {}),
+    opts: Object.assign({ slippageTicks: 1, limitThrough: false, conservative: true, quotes: false, fillMode: 'queue', extraSlip: 0 }, opts || {}),
     pos: null, orders: [], trades: [], fills: [],
     realized: 0, commission: 0,
     last: null, seq: 1, tradeSeq: 1,
+    quoter: null, quote: null, fast: 0,
     onOpen: null, onClose: null
   };
+  if (b.opts.quotes) b.quoter = createQuoter(b.inst.tick);
+  return b;
 }
-function bMark(b, price, time, idx) { b.last = { price, time, idx }; }
+function bMark(b, price, time, idx) {
+  b.last = { price, time, idx };
+  if (b.quoter) b.quote = b.quoter.reset(price);
+}
+/** The inside market: {bid, ask, spread (ticks), last}. Without quotes both sides are the last price. */
+function bQuote(b) {
+  if (!b.last) return null;
+  if (b.quote) return { bid: b.quote.bid, ask: b.quote.ask, spread: b.quote.spread, last: b.last.price };
+  return { bid: b.last.price, ask: b.last.price, spread: 0, last: b.last.price };
+}
 
 function unrealized(b) {
   const p = b.pos;
@@ -550,7 +572,8 @@ function closeTrade(b, p, reason) {
     mfe: p.mfe, mae: p.mae,
     mfeR: riskPts ? p.mfe / riskPts : null, maeR: riskPts ? p.mae / riskPts : null,
     reason, ambiguous: p.ambiguous, slAtEntry: p.slAtEntry, tpAtEntry: p.tpAtEntry,
-    plannedRR: p.plannedRR, adds: p.adds, ctx: p.ctx || null, notes: [], after: null
+    plannedRR: p.plannedRR, adds: p.adds, ctx: p.ctx || null, notes: [], after: null,
+    slippage: p.slip || 0
   };
   b.trades.push(t);
   b.pos = null;
@@ -558,12 +581,16 @@ function closeTrade(b, p, reason) {
   return t;
 }
 
-function applyFill(b, side, qty, price, reason, br) {
+function newQueue(b, key) {
+  return b.quoter && b.opts.fillMode === 'queue' ? queueAhead(b.inst.code, key) : 0;
+}
+
+function applyFill(b, side, qty, price, reason, br, slipTicks) {
   const inst = b.inst, pv = inst.pointValue, tick = inst.tick;
   const fee = inst.commission * qty;
   b.commission += fee;
   b.realized -= fee;
-  const fill = { id: b.seq++, time: b.last.time, idx: b.last.idx, side, qty, price, reason };
+  const fill = { id: b.seq++, time: b.last.time, idx: b.last.idx, side, qty, price, reason, slip: slipTicks || 0 };
   b.fills.push(fill);
   let remaining = qty, feeLeft = fee;
   const p = b.pos;
@@ -573,6 +600,7 @@ function applyFill(b, side, qty, price, reason, br) {
     const feePart = fee * closeQty / qty;
     feeLeft -= feePart;
     p.gross += pnl; p.comm += feePart;
+    p.slip = (p.slip || 0) + (slipTicks || 0) * closeQty / qty;
     b.realized += pnl;
     p.exitCost += price * closeQty; p.exitQty += closeQty;
     p.qty -= closeQty;
@@ -587,19 +615,20 @@ function applyFill(b, side, qty, price, reason, br) {
       q.maxQty = Math.max(q.maxQty, q.qty);
       q.entryCost += price * remaining; q.entryQty += remaining;
       q.comm += feeLeft; q.adds++;
+      q.slip = (q.slip || 0) + (slipTicks || 0);
       if (q.sl == null && br && br.sl > 0) q.sl = roundTo(price - side * br.sl, tick);
-      if (q.tp == null && br && br.tp > 0) q.tp = roundTo(price + side * br.tp, tick);
+      if (q.tp == null && br && br.tp > 0) { q.tp = roundTo(price + side * br.tp, tick); q.tpQueue = newQueue(b, fill.id * 7919); }
       if (q.sl != null) q.riskUsd = Math.max(q.riskUsd || 0, Math.abs(q.avg - q.sl) * pv * q.qty);
     } else {
       const n = {
         tradeId: b.tradeSeq++, side, qty: remaining, avg: price, maxQty: remaining,
         entryCost: price * remaining, entryQty: remaining, exitCost: 0, exitQty: 0,
         gross: 0, comm: feeLeft, openTime: b.last.time, openIdx: b.last.idx,
-        sl: null, tp: null, riskUsd: null, mfe: 0, mae: 0, ambiguous: false, adds: 0,
-        slAtEntry: null, tpAtEntry: null, plannedRR: null, ctx: null
+        sl: null, tp: null, tpQueue: 0, riskUsd: null, mfe: 0, mae: 0, ambiguous: false, adds: 0,
+        slAtEntry: null, tpAtEntry: null, plannedRR: null, ctx: null, slip: slipTicks || 0
       };
       if (br && br.sl > 0) n.sl = roundTo(price - side * br.sl, tick);
-      if (br && br.tp > 0) n.tp = roundTo(price + side * br.tp, tick);
+      if (br && br.tp > 0) { n.tp = roundTo(price + side * br.tp, tick); n.tpQueue = newQueue(b, fill.id * 7919); }
       n.slAtEntry = n.sl; n.tpAtEntry = n.tp;
       if (n.sl != null) n.riskUsd = Math.abs(price - n.sl) * pv * n.qty;
       if (n.sl != null && n.tp != null) n.plannedRR = Math.abs(n.tp - price) / Math.abs(price - n.sl);
@@ -613,29 +642,56 @@ function applyFill(b, side, qty, price, reason, br) {
 
 function sideWord(side) { return side === 1 ? 'buy' : 'sell'; }
 
+/** Ticks a market order of this size pays beyond the inside quote. */
+function marketSlip(b, qty) {
+  const size = Math.floor(qty / (b.inst.code === 'NQ' ? 12 : 60));
+  return (b.opts.extraSlip || 0) + fastSlipTicks(b.fast) + size;
+}
+/** Price of a market order now, and the ticks of slippage in it. */
+function marketPrice(b, side, qty) {
+  const tick = b.inst.tick;
+  if (!b.quote) {
+    const s = b.opts.slippageTicks;
+    return { px: roundTo(b.last.price + side * s * tick, tick), slip: s };
+  }
+  const s = marketSlip(b, qty);
+  const base = side === 1 ? b.quote.ask : b.quote.bid;
+  return { px: roundTo(base + side * s * tick, tick), slip: s + (base - b.last.price) * side / tick };
+}
+
 /** Place an order. req: {side: 1|-1, type: 'market'|'limit'|'stop', qty, price?, sl?, tp?} (sl/tp = distance in points). */
 function bPlace(b, req) {
   if (!b.last) return { ok: false, error: 'Start a replay before placing orders.' };
   const tick = b.inst.tick;
   const qty = Math.round(req.qty);
-  if (!(qty >= 1 && qty <= 100)) return { ok: false, error: 'Quantity must be between 1 and 100 contracts.' };
+  if (!(qty >= 1 && qty <= 1000)) return { ok: false, error: 'Quantity must be between 1 and 1000 contracts.' };
   const br = { sl: req.sl > 0 ? req.sl : null, tp: req.tp > 0 ? req.tp : null };
   const last = b.last.price, side = req.side;
   if (req.type === 'market') {
-    const px = roundTo(last + side * b.opts.slippageTicks * tick, tick);
-    return { ok: true, fill: applyFill(b, side, qty, px, 'Market', br) };
+    const m = marketPrice(b, side, qty);
+    return { ok: true, fill: applyFill(b, side, qty, m.px, 'Market', br, m.slip) };
   }
   const price = roundTo(+req.price, tick);
   if (!isFinite(price) || price <= 0) return { ok: false, error: 'Enter a valid price.' };
+  let queue = 0;
   if (req.type === 'limit') {
-    if ((side === 1 && price >= last) || (side === -1 && price <= last)) {
+    if (b.quote) {
+      const far = side === 1 ? b.quote.ask : b.quote.bid, near = side === 1 ? b.quote.bid : b.quote.ask;
+      if ((side === 1 && price >= far) || (side === -1 && price <= far)) {
+        const m = marketPrice(b, side, qty);
+        const px = side === 1 ? Math.min(price, m.px) : Math.max(price, m.px);
+        return { ok: true, fill: applyFill(b, side, qty, px, 'Limit', br, (px - far) * side / tick), marketable: true };
+      }
+      // inside the spread you are the new best price, with nobody ahead of you
+      queue = (side === 1 ? price > near : price < near) ? 0 : newQueue(b, b.seq * 7919 + Math.floor(b.last.time));
+    } else if ((side === 1 && price >= last) || (side === -1 && price <= last)) {
       return { ok: true, fill: applyFill(b, side, qty, last, 'Limit', br), marketable: true };
     }
   } else if (req.type === 'stop') {
     if (side === 1 && price <= last) return { ok: false, error: 'A buy stop has to be above the current price. Use a buy limit to buy lower.' };
     if (side === -1 && price >= last) return { ok: false, error: 'A sell stop has to be below the current price. Use a sell limit to sell higher.' };
   } else return { ok: false, error: 'Unknown order type.' };
-  const order = { id: b.seq++, side, type: req.type, qty, price, sl: br.sl, tp: br.tp, time: b.last.time, idx: b.last.idx };
+  const order = { id: b.seq++, side, type: req.type, qty, price, sl: br.sl, tp: br.tp, time: b.last.time, idx: b.last.idx, queue, queue0: queue };
   b.orders.push(order);
   return { ok: true, order };
 }
@@ -655,9 +711,19 @@ function bModify(b, id, newPrice) {
   if (o.type === 'stop' && ((o.side === 1 && price <= last) || (o.side === -1 && price >= last))) {
     return { ok: false, error: `A ${sideWord(o.side)} stop has to be ${o.side === 1 ? 'above' : 'below'} the current price.` };
   }
-  if (o.type === 'limit' && ((o.side === 1 && price >= last) || (o.side === -1 && price <= last))) {
-    b.orders.splice(b.orders.indexOf(o), 1);
-    return { ok: true, fill: applyFill(b, o.side, o.qty, last, 'Limit', { sl: o.sl, tp: o.tp }) };
+  if (o.type === 'limit') {
+    const far = b.quote ? (o.side === 1 ? b.quote.ask : b.quote.bid) : last;
+    if ((o.side === 1 && price >= far) || (o.side === -1 && price <= far)) {
+      b.orders.splice(b.orders.indexOf(o), 1);
+      if (b.quote) {
+        const m = marketPrice(b, o.side, o.qty);
+        const px = o.side === 1 ? Math.min(price, m.px) : Math.max(price, m.px);
+        return { ok: true, fill: applyFill(b, o.side, o.qty, px, 'Limit', { sl: o.sl, tp: o.tp }, (px - far) * o.side / b.inst.tick) };
+      }
+      return { ok: true, fill: applyFill(b, o.side, o.qty, last, 'Limit', { sl: o.sl, tp: o.tp }) };
+    }
+    // a moved order goes to the back of the queue at its new price
+    if (price !== o.price) { o.queue = newQueue(b, o.id * 7919 + Math.floor(b.last.time)); o.queue0 = o.queue; }
   }
   o.price = price;
   return { ok: true, order: o };
@@ -676,6 +742,7 @@ function bSetBrackets(b, sl, tp) {
   if (ntp != null && (long ? ntp <= last : ntp >= last)) {
     return { ok: false, error: `The target has to be ${long ? 'above' : 'below'} the current price for a ${long ? 'long' : 'short'}.` };
   }
+  if (ntp !== p.tp) p.tpQueue = ntp == null ? 0 : newQueue(b, b.seq * 104729 + Math.floor(b.last.time));
   p.sl = nsl; p.tp = ntp;
   if (p.sl != null && p.riskUsd == null) p.riskUsd = Math.abs(p.avg - p.sl) * b.inst.pointValue * p.qty;
   return { ok: true };
@@ -684,18 +751,27 @@ function bSetBrackets(b, sl, tp) {
 function bFlatten(b, reason) {
   const p = b.pos;
   if (!p) return null;
-  const px = roundTo(b.last.price - p.side * b.opts.slippageTicks * b.inst.tick, b.inst.tick);
-  return applyFill(b, -p.side, p.qty, px, reason || 'Manual');
+  const m = marketPrice(b, -p.side, p.qty);
+  return applyFill(b, -p.side, p.qty, m.px, reason || 'Manual', null, m.slip);
 }
 function bReverse(b) {
   const p = b.pos;
   if (!p) return null;
-  const px = roundTo(b.last.price - p.side * b.opts.slippageTicks * b.inst.tick, b.inst.tick);
-  return applyFill(b, -p.side, p.qty * 2, px, 'Reversed');
+  const m = marketPrice(b, -p.side, p.qty * 2);
+  return applyFill(b, -p.side, p.qty * 2, m.px, 'Reversed', null, m.slip);
+}
+
+/** Price (in the direction of travel) at which a resting limit counts as filled. */
+function limitLevel(b, price, side, queue) {
+  const tick = b.inst.tick;
+  if (!b.quoter) return price - side * (b.opts.limitThrough ? tick : 0);
+  const mode = b.opts.fillMode;
+  if (mode === 'touch' || (mode === 'queue' && queue <= 0)) return price;
+  return price - side * tick;
 }
 
 /** Find the next order/stop/target that price reaches moving from cur to z. */
-function nextTrigger(b, cur, z, through) {
+function nextTrigger(b, cur, z) {
   const up = z > cur;
   let best = null, bestD = Infinity;
   const test = (E, dir, kind, side, src, order) => {
@@ -705,22 +781,48 @@ function nextTrigger(b, cur, z, through) {
     if (d < bestD || (d === bestD && src !== 'order')) { bestD = d; best = { level: E, kind, side, src, order }; }
   };
   for (const o of b.orders) {
-    if (o.type === 'limit') test(o.price - o.side * through, o.side === 1 ? 'down' : 'up', 'limit', o.side, 'order', o);
+    if (o.type === 'limit') test(limitLevel(b, o.price, o.side, o.queue), o.side === 1 ? 'down' : 'up', 'limit', o.side, 'order', o);
     else test(o.price, o.side === 1 ? 'up' : 'down', 'stop', o.side, 'order', o);
   }
   const p = b.pos;
   if (p) {
     if (p.sl != null) test(p.sl, p.side === 1 ? 'down' : 'up', 'stop', -p.side, 'sl');
-    if (p.tp != null) test(p.tp + p.side * through, p.side === 1 ? 'up' : 'down', 'limit', -p.side, 'tp');
+    if (p.tp != null) test(limitLevel(b, p.tp, -p.side, p.tpQueue), p.side === 1 ? 'up' : 'down', 'limit', -p.side, 'tp');
   }
   return best;
 }
 
-/** Advance the simulator through one bar. Returns the fills it produced. */
+/** Volume traded at a price wears down the queue ahead of resting limits there; returns fills. */
+function consumeQueue(b, price, vol, fills) {
+  if (!(vol > 0)) return;
+  const eq = x => Math.abs(x - price) < 1e-9;
+  for (const o of b.orders.slice()) {
+    if (o.type !== 'limit' || !eq(o.price) || o.queue <= 0) continue;
+    o.queue -= vol;
+    if (o.queue <= 0) {
+      b.orders.splice(b.orders.indexOf(o), 1);
+      fills.push(applyFill(b, o.side, o.qty, o.price, 'Limit', { sl: o.sl, tp: o.tp }, 0));
+    }
+  }
+  const p = b.pos;
+  if (p && p.tp != null && eq(p.tp) && p.tpQueue > 0) {
+    p.tpQueue -= vol;
+    if (p.tpQueue <= 0) fills.push(applyFill(b, -p.side, p.qty, p.tp, 'Target', null, 0));
+  }
+}
+
+/**
+ * Advance the simulator through one bar of any length: {t, o, h, l, c, v, idx, dur?, fast?}.
+ * dur is the bar's length in seconds (default 60); fast overrides the market-speed estimate.
+ * Returns the fills it produced.
+ */
 function bOnBar(b, bar) {
   const prevClose = b.last ? b.last.price : null;
   b.last = { price: bar.o, time: bar.t, idx: bar.idx };
-  const tick = b.inst.tick, slip = b.opts.slippageTicks * tick, through = b.opts.limitThrough ? tick : 0;
+  const tick = b.inst.tick, Q = !!b.quoter;
+  const f = bar.fast != null ? bar.fast : fastness((bar.h - bar.l) / tick, bar.dur || 60);
+  b.fast = f;
+  const legacySlip = b.opts.slippageTicks * tick;
   const fills = [];
   const p0 = b.pos;
   let path;
@@ -735,29 +837,44 @@ function bOnBar(b, bar) {
   const segs = [];
   if (prevClose != null && prevClose !== bar.o) segs.push([prevClose, bar.o, true]);
   for (let k = 0; k < 3; k++) if (path[k] !== path[k + 1]) segs.push([path[k], path[k + 1], false]);
-  for (const [a, z, gap] of segs) {
+  const queueMode = Q && b.opts.fillMode === 'queue';
+  let dist = 0;
+  for (const s of segs) if (!s[2]) dist += Math.abs(s[1] - s[0]);
+  const etMin = Q ? etMinuteOfDay(bar.t) : 0;
+  segs.forEach(([a, z, gap], si) => {
+    const levels = Math.round(Math.abs(z - a) / tick) + 1;
+    const perLevel = gap ? 0 : (bar.v || 0) * (dist > 0 ? Math.abs(z - a) / dist : 1) / levels;
+    if (queueMode && perLevel > 0) consumeQueue(b, a, perLevel, fills);
     let cur = a;
     for (let guard = 0; guard < 64; guard++) {
-      const ev = nextTrigger(b, cur, z, through);
+      const ev = nextTrigger(b, cur, z);
       if (!ev) break;
       const at = gap ? z : ev.level;
-      let px;
-      if (ev.kind === 'stop') px = roundTo(at + ev.side * slip, tick);
-      else if (gap) px = at;
+      let px, slip = 0;
+      if (ev.kind === 'stop') {
+        if (Q) {
+          slip = (b.opts.extraSlip || 0) + fastSlipTicks(f) + (noise(Math.floor(bar.t * 16) + si, 31 + b.seq) < 0.25 ? 1 : 0);
+          px = roundTo(at + ev.side * slip * tick, tick);
+        } else { px = roundTo(at + ev.side * legacySlip, tick); slip = b.opts.slippageTicks; }
+        if (gap) slip += Math.abs(at - (ev.src === 'order' ? ev.order.price : b.pos.sl)) / tick;
+      } else if (gap) px = at;
       else px = ev.src === 'order' ? ev.order.price : b.pos.tp;
       b.last.price = at;
       if (ev.src === 'order') {
         b.orders.splice(b.orders.indexOf(ev.order), 1);
         fills.push(applyFill(b, ev.side, ev.order.qty, px, ev.order.type === 'limit' ? 'Limit' : 'Stop',
-          { sl: ev.order.sl, tp: ev.order.tp }));
+          { sl: ev.order.sl, tp: ev.order.tp }, slip));
       } else {
-        fills.push(applyFill(b, -b.pos.side, b.pos.qty, px, ev.src === 'sl' ? 'Stop' : 'Target'));
+        fills.push(applyFill(b, -b.pos.side, b.pos.qty, px, ev.src === 'sl' ? 'Stop' : 'Target', null, slip));
       }
       cur = at;
       updateExcursion(b, at);
     }
+    b.last.price = z;
+    if (queueMode && perLevel > 0) consumeQueue(b, z, perLevel, fills);
+    if (Q) b.quoter.update(z, Math.floor(bar.t * 16) * 4 + si, f, etMin);
     updateExcursion(b, z);
-  }
+  });
   b.last = { price: bar.c, time: bar.t, idx: bar.idx };
   return fills;
 }
@@ -1177,7 +1294,7 @@ const TTEngine = {
   SampleDataset, CsvDataset, RealDataset, FIRST_REAL_DAY, splitSessions, sliceBars, emptyBars, assembleReplay, indexAtEtMinute,
   bucketStart, createAgg, aggPush, aggregate,
   ema, sma, bollinger, rsi, macd, atr, vwap, roundTo,
-  INSTRUMENTS, createBroker, bMark, bPlace, bCancel, bCancelAll, bModify, bSetBrackets,
+  INSTRUMENTS, createBroker, bMark, bQuote, bPlace, bCancel, bCancelAll, bModify, bSetBrackets,
   bFlatten, bReverse, bOnBar, bEndSession, unrealized,
   computeStats, entryContext, coachNotes, afterExitNote, levelNotes, THEMES,
   computeLevels, findSweeps, findFVGs, sessionMinuteOf,

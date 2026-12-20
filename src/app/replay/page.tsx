@@ -10,7 +10,7 @@ export default async function ReplayPage({ searchParams }: { searchParams: Promi
   const user = await getUser();
   const l = slug ? LESSONS.find(x => x.slug === slug) : undefined;
   return (
-    <main>
+    <main className="tv-page">
       <h1 className="sr">Replay trainer</h1>
       <TrainerClient
         signedIn={!!user}

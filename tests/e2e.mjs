@@ -34,11 +34,13 @@ ok(await page.locator('h1').first().textContent().then(t => /Replay any Nasdaq s
 await page.goto(BASE + '/replay?debug=1');
 await page.waitForFunction(() => window.__tt && window.__tt.st.agg && window.__tt.st.agg.time.length > 100, null, { timeout: 20000 });
 ok(true, 'trainer mounted');
-ok(await page.locator('#btnBuy').isEnabled(), 'ticket enabled');
+ok(await page.locator('#btnSubmit').isEnabled(), 'order panel enabled');
+ok(await page.locator('.site-nav').isHidden(), 'the replay fills the screen (site menu tucked into the logo menu)');
 await page.click('#btnPlay');
 await page.waitForTimeout(1200);
 await page.click('#btnPlay');
-await page.click('#btnBuy');
+ok(await page.evaluate(() => window.__tt.st.clockT > window.__tt.st.rep.bars.t[window.__tt.st.cursor]), 'the market clock moved while playing');
+await page.click('#btnSubmit');
 for (let k = 0; k < 500; k++) {
   if (await page.evaluate(() => !window.__tt.st.broker.pos)) break;
   await page.keyboard.press('ArrowRight');
@@ -51,7 +53,7 @@ await page.click('#tabs [data-tab="journal"]');
 await page.waitForTimeout(400);
 ok(/saved session/.test(await page.locator('#panel-journal').textContent()), 'journal tab shows the saved session');
 if (SHOTS) {
-  await page.click('#btnBuy');
+  await page.click('#btnSubmit');
   for (let k = 0; k < 6; k++) await page.keyboard.press('ArrowRight');
   await page.click('#tabs [data-tab="trades"]');
   await page.waitForTimeout(400);
@@ -59,7 +61,8 @@ if (SHOTS) {
 }
 
 // leave and come back (unmount + remount) without errors
-await page.click('.site-nav a[href="/learn"]');
+await page.click('#btnMenu');
+await page.click('#popMenu a[href="/learn"]');
 await page.waitForURL('**/learn');
 await page.click('.site-nav a[href="/replay"]');
 await page.waitForFunction(() => window.__tt === undefined || (window.__tt.st && window.__tt.st.agg), null, { timeout: 15000 });
@@ -92,7 +95,7 @@ await page.waitForFunction(() => window.__tt === undefined, null, { timeout: 300
 await page.waitForSelector('#lessonCard:not([hidden])', { timeout: 15000 });
 ok(/Fair value gaps/.test(await page.locator('#lessonCard').textContent()), 'practice card shows the lesson');
 ok(await page.locator('#tfGroup [data-tf="5"][aria-pressed="true"]').count() === 1, 'practice opens on the 5-minute chart');
-ok(!(await page.locator('#hiddenDay').isHidden()), 'practice day is blind');
+ok(/Hidden day/.test(await page.locator('#replayLabel').textContent()), 'practice day is blind');
 
 // sign-in page in guest mode
 await page.goto(BASE + '/login');

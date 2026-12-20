@@ -39,7 +39,8 @@ export default function TrainerClient({ signedIn, aiCoach, realOwner, lesson }: 
         blind: q.has('blind') ? q.get('blind') === '1' : undefined,
         random: q.get('random') === '1',
         day: q.get('day') || undefined,
-        tf: q.has('tf') ? Number(q.get('tf')) : undefined
+        tf: q.has('tf') ? Number(q.get('tf')) : undefined,
+        speed: q.has('speed') ? Number(q.get('speed')) : undefined
       },
       lesson,
       realData: { owner: realOwner },

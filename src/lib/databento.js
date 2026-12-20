@@ -11,13 +11,13 @@ export function looksLikeDatabentoKey(key) {
   return typeof key === 'string' && /^db-[A-Za-z0-9]{16,64}$/.test(key);
 }
 
-/** Form body for one 1-minute bar request. start is inclusive, end exclusive (ISO 8601, UTC). */
-export function rangeForm({ symbol, start, end }) {
+/** Form body for one bar request (1-minute by default). start is inclusive, end exclusive (ISO 8601, UTC). */
+export function rangeForm({ symbol, start, end, schema }) {
   return new URLSearchParams({
     dataset: DATABENTO_DATASET,
     symbols: symbol,
     stype_in: 'continuous',
-    schema: 'ohlcv-1m',
+    schema: schema || 'ohlcv-1m',
     start,
     end,
     encoding: 'json',
@@ -79,4 +79,78 @@ export function upstreamError(status, detail) {
     case 429: return { status: 429, error: 'Databento is limiting requests right now. Try again in a few seconds.' };
     default: return { status: 502, error: `Databento returned an error (${status})${d ? ': ' + d : ''}. Try again in a moment.` };
   }
+}
+
+// ------------------------------------------------------------ options data
+/**
+ * Parent symbols for E-mini Nasdaq-100 futures and every family of options on them, grouped
+ * into requests: quarterly and month-end options with the futures, Friday weeklies, then the
+ * Monday to Thursday weeklies (CME Globex codes Q1A-Q5A, Q1B-Q5B, Q1C-Q5C, Q1D-Q5D).
+ */
+export const NQ_OPTION_GROUPS = [
+  ['NQ.FUT', 'NQ.OPT', 'QNE.OPT'],
+  ['QN1.OPT', 'QN2.OPT', 'QN3.OPT', 'QN4.OPT'],
+  ['Q1A.OPT', 'Q2A.OPT', 'Q3A.OPT', 'Q4A.OPT', 'Q5A.OPT'],
+  ['Q1B.OPT', 'Q2B.OPT', 'Q3B.OPT', 'Q4B.OPT', 'Q5B.OPT'],
+  ['Q1C.OPT', 'Q2C.OPT', 'Q3C.OPT', 'Q4C.OPT', 'Q5C.OPT'],
+  ['Q1D.OPT', 'Q2D.OPT', 'Q3D.OPT', 'Q4D.OPT', 'Q5D.OPT']
+];
+
+/** Form body for definitions or statistics of everything under some parent symbols, as CSV. */
+export function parentForm({ symbols, schema, start, end }) {
+  return new URLSearchParams({
+    dataset: DATABENTO_DATASET,
+    symbols: symbols.join(','),
+    stype_in: 'parent',
+    schema,
+    start,
+    end,
+    encoding: 'csv',
+    pretty_px: 'true',
+    pretty_ts: 'true'
+  });
+}
+
+function splitCsvLine(line) {
+  if (line.indexOf('"') < 0) return line.split(',');
+  const out = [];
+  let cur = '', q = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (q) {
+      if (ch === '"') { if (line[i + 1] === '"') { cur += '"'; i++; } else q = false; }
+      else cur += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === ',') { out.push(cur); cur = ''; }
+    else cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+/**
+ * Incremental CSV reader for large responses. push() text as it arrives; onRow(values, index)
+ * gets each data row as an array, with index mapping column names to positions.
+ */
+export function createCsvReader(onRow) {
+  let index = null, rest = '', rows = 0;
+  const line = raw => {
+    const s = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (!s) return;
+    const v = splitCsvLine(s);
+    if (!index) { index = {}; v.forEach((name, i) => { index[name.trim()] = i; }); return; }
+    rows++;
+    onRow(v, index);
+  };
+  return {
+    push(chunk) {
+      const text = rest + chunk;
+      let from = 0, i;
+      while ((i = text.indexOf('\n', from)) >= 0) { line(text.slice(from, i)); from = i + 1; }
+      rest = text.slice(from);
+    },
+    end() { if (rest) line(rest); rest = ''; },
+    get rows() { return rows; },
+    get columns() { return index; }
+  };
 }

@@ -13,7 +13,7 @@ export default function Home() {
         <section className="hero">
           <div>
             <span className="eyebrow">Nasdaq-100 futures · MNQ and NQ</span>
-            <h1>Replay any Nasdaq session. <em>Trade it bar by bar.</em></h1>
+            <h1>Replay any Nasdaq session. <em>Trade it tick by tick.</em></h1>
             <p className="lede">
               Step through a full Globex day, trade it with real order types, and get coached on every trade.
               Your journal and stats show what to fix next.
@@ -33,7 +33,7 @@ export default function Home() {
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
               src="/preview-dark.png" width={1440} height={848}
-              alt="The replay screen: a 1-minute Nasdaq-100 futures chart with moving averages, VWAP, RSI and MACD, an open position with its stop and target, and the order ticket."
+              alt="The replay screen: a 1-minute Nasdaq-100 futures chart with moving averages, VWAP and GEX levels, an open position with its stop and target on the chart, buy and sell buttons at the bid and ask, the replay controls and the order panel."
             />
           </div>
         </section>
@@ -42,7 +42,7 @@ export default function Home() {
         <div className="features">
           <article className="feature wide">
             <h3>Replay any session</h3>
-            <p>Pick a date, or a random day with the date hidden so you can&apos;t trade from memory. Start at the Globex open, London, the 08:30 data or the cash open, then play, step or skip ahead. Bars after the cursor stay hidden until the session ends.</p>
+            <p>Pick a date, or a random day with the date hidden so you can&apos;t trade from memory. Start at the Globex open, London, the 08:30 data or the cash open, then play it in real time or up to 600 times faster. Every minute plays out second by second, so the candle forms and the price ticks the way it did live.</p>
             <div className="session-band" aria-hidden="true">
               <div className="bar">
                 {SEGMENTS.map((s, i) => <div key={i} className={[s.rth ? 'rth' : '', s.m < 160 ? 'narrow' : ''].join(' ').trim() || undefined} style={{ width: `${(s.m / 1380) * 100}%` }}>{s.name}</div>)}
@@ -52,7 +52,7 @@ export default function Home() {
           </article>
           <article className="feature">
             <h3>Trade it like the real thing</h3>
-            <p>Market, limit and stop orders with stops and targets you drag on the chart. Commission, slippage and gap fills are included, and EMA, VWAP, RSI, MACD, Fibonacci and position tools are on the chart.</p>
+            <p>Buy the ask, sell the bid. Stops slip in fast markets and limit orders wait their turn in the queue. Practise under prop firm evaluation rules, with GEX levels from the options market and a full set of chart tools.</p>
           </article>
           <article className="feature">
             <h3>A coach on every trade</h3>

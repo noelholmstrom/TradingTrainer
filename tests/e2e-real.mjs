@@ -16,7 +16,8 @@ const KEY = 'db-' + 'Test1234'.repeat(3) + 'abcde';
 const BAD = 'db-' + 'bad'.repeat(9) + 'xx';
 let fails = 0;
 const ok = (c, m) => { if (!c) { fails++; console.log('FAIL:', m); } else console.log('ok  ', m); };
-const mockCount = async () => (await (await fetch(MOCK + '/stats')).json()).requests;
+const mockCount = async () => (await (await fetch(MOCK + '/stats')).json()).bySchema['ohlcv-1m'] || 0;
+const mockStats = async () => (await (await fetch(MOCK + '/stats')).json()).bySchema;
 const lastDay = E.lastCompletedTradingDay(Date.now());
 
 const browser = await pw.chromium.launch(process.env.CHROME ? { executablePath: process.env.CHROME } : {});
@@ -50,7 +51,7 @@ await page.click('#dbnSave');
 await loaded(d => window.__tt.st.rep && window.__tt.st.rep.kind === 'real' && window.__tt.st.rep.date === d && !window.__tt.st.loading, lastDay);
 const info = await page.evaluate(() => { const r = window.__tt.st.rep; return { n: r.sessionEnd - r.sessionStart, ctx: r.sessionStart, label: document.querySelector('#dataLabel').textContent }; });
 ok(info.n > 1000 && info.ctx > 3000, `latest real day loaded with context (${info.n} bars, ${info.ctx} before)`);
-ok(info.label === 'Real NQ data', 'data chip says real data');
+ok(/CME data/.test(info.label), 'data chip says real data (' + info.label + ')');
 const used = (await mockCount()) - before;
 ok(used === 1, `one request for the day and its context (${used})`);
 
@@ -64,10 +65,22 @@ ok((await mockCount()) - before === 1, 'picked day loads with one request; resta
 
 // trade it
 await page.click('#btnPlay'); await page.waitForTimeout(800); await page.click('#btnPlay');
-await page.click('#btnBuy');
+await page.click('#btnSubmit');
 for (let k = 0; k < 600; k++) { if (await page.evaluate(() => !window.__tt.st.broker.pos)) break; await page.keyboard.press('ArrowRight'); }
 const tr = await page.evaluate(() => window.__tt.st.broker.trades[0]);
 ok(!!tr && isFinite(tr.net), 'a trade on real data closes with a result');
+
+// second by second: the played minutes came from real 1-second bars
+const ticks = await page.evaluate(() => ({ real: window.__tt.st.realMinutes, synth: window.__tt.st.synthMinutes, parts: [...window.__tt.st.sec.parts.values()].filter(v => typeof v === 'object').length }));
+ok(ticks.parts >= 1 && ticks.real > 0, `minutes played from real 1-second data (${ticks.real} real, ${ticks.synth} filled in, ${ticks.parts} parts loaded)`);
+ok(((await mockStats())['ohlcv-1s'] || 0) >= 1, '1-second bars were requested from Databento');
+
+// GEX levels for the real day, from the options definitions and statistics
+await page.waitForFunction(() => window.__tt.st.gex && window.__tt.st.gex.status !== 'loading', null, { timeout: 60000 });
+const gx = await page.evaluate(() => { const g = window.__tt.st.gex; return { status: g.status, err: g.error, n: g.data && g.data.levels.length, opts: g.data && g.data.options, src: g.data && g.data.source }; });
+ok(gx.status === 'ready' && gx.n >= 3 && gx.src === 'databento', `GEX levels calculated for the real day (${JSON.stringify(gx)})`);
+const sch = await mockStats();
+ok((sch.definition || 0) >= 6 && (sch.statistics || 0) >= 6, `options definitions and statistics were requested (${sch.definition} / ${sch.statistics})`);
 
 // holiday: falls forward to the next session
 await page.evaluate(() => { const i = document.querySelector('#dayInput'); i.value = '2024-07-04'; i.dispatchEvent(new Event('change', { bubbles: true })); });
@@ -128,6 +141,18 @@ ok((await direct('from=2024-03-12&to=2024-03-12&symbol=ES', { 'x-databento-key':
 ok((await mockCount()) === before, 'none of those reached Databento');
 const okRes = await fetch(BASE + '/api/bars?from=2024-03-12&to=2024-03-12&symbol=MNQ', { headers: { 'x-databento-key': KEY } });
 ok(okRes.ok && /private/.test(okRes.headers.get('cache-control') || ''), 'responses are never cached for other people');
+const tk = async (q, h) => { const r = await fetch(BASE + '/api/ticks?' + q, { headers: h || {} }); return [r.status, await r.json()]; };
+ok((await tk('date=2024-03-12&part=8'))[0] === 401, 'ticks: no key, 401');
+ok((await tk('date=2024-03-12&part=12', { 'x-databento-key': KEY }))[0] === 400, 'ticks: part out of range, 400');
+ok((await tk('date=2024-03-16&part=3', { 'x-databento-key': KEY }))[0] === 400, 'ticks: a Saturday, 400');
+const [ts, tb] = await tk('date=2024-03-12&part=8', { 'x-databento-key': KEY });
+ok(ts === 200 && tb.sec && tb.sec.n > 1000 && tb.start === E.etToUtc('2024-03-11', 18, 0) + 8 * 7200, `ticks: two hours of 1-second bars (${tb.sec && tb.sec.n})`);
+const gr = await fetch(BASE + '/api/gex?date=2024-03-12');
+ok(gr.status === 401, 'gex: no key, 401');
+const gr2 = await fetch(BASE + '/api/gex?date=2024-03-12', { headers: { 'x-databento-key': KEY } });
+const gj = await gr2.json();
+ok(gr2.ok && gj.levels && gj.levels.length >= 3 && gj.prevDate === '2024-03-11' && /private/.test(gr2.headers.get('cache-control') || ''), `gex: levels from the session before (${gj.prevDate}, ${gj.options} options)`);
+ok(!('defs' in gj) && !('chain' in gj) && JSON.stringify(gj).length < 40000, 'gex: only the levels leave the server');
 
 ok(errors.length === 0, 'no page errors' + (errors.length ? ': ' + errors.join(' | ') : ''));
 await browser.close();
