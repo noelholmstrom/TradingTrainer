@@ -39,7 +39,7 @@ export function createGexCollector(opts) {
       const k = num(v[ix.strike_price]);
       defs.set(id, {
         cls, exp, k: cls === 'F' ? null : k,
-        sym: v[ix.raw_symbol] || '', under: (v[ix.underlying] || '').trim(), asset: v[ix.asset] || ''
+        sym: v[ix.raw_symbol] || '', under: (v[ix.underlying] || '').trim(), uid: ix.underlying_id != null ? v[ix.underlying_id] : '', asset: v[ix.asset] || ''
       });
     },
     statistic(v, ix) {
@@ -85,12 +85,13 @@ export function createGexCollector(opts) {
       const front = byVol[0] || live.sort((a, b) => a.exp - b.exp)[0];
       const F = front.settle;
       const futBySym = new Map(live.map(f => [f.sym, f]));
+      const futById = new Map(live.map(f => [String(f.id), f]));
       const chain = [];
       for (const [id, d] of defs) {
         if (d.cls === 'F' || !(d.k > 0) || !(d.exp > opts.asOf) || d.exp - opts.asOf > maxDays * 86400) continue;
         const s = stats.get(id);
         if (!s || !(s.oi > 0)) continue;
-        const u = futBySym.get(d.under);
+        const u = futBySym.get(d.under) || (d.uid ? futById.get(String(d.uid)) : null);
         const Fu = u ? u.settle : F;
         if (Math.abs(d.k - Fu) > band * Fu) continue;
         chain.push({ k: d.k, cp: d.cls, exp: d.exp, oi: s.oi, px: s.settle > 0 ? s.settle : null, F: Fu, basis: Fu - F });
